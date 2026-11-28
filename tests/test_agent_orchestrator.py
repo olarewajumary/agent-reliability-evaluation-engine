@@ -1,9 +1,6 @@
-
 import pytest
 
 from app.agent.orchestrator import AgentOrchestrator
-from app.agent.schemas import AgentTask
-from app.agent.schemas import EvidenceItem, GeneratedAnswer
 from app.monitoring.recorder import TraceRecorder
 from app.policies.engine import PolicyEngine
 from app.policies.enforcer import PolicyEnforcer
@@ -11,6 +8,13 @@ from app.policies.schemas import PolicyDecision, ToolPolicy
 from app.tools.executor import ToolExecutor
 from app.tools.registry import BaseTool, ToolRegistry
 from app.tools.schemas import ToolRequest, ToolStatus
+from app.agent.schemas import (
+    AgentTask,
+    ClaimGroundingAssessment,
+    EvidenceItem,
+    GeneratedAnswer,
+    GeneratedClaim,
+)
 
 
 class MockGitHubTool(BaseTool):
@@ -91,15 +95,18 @@ class EvidenceSearchTool(BaseTool):
 
 
 class FakeResponseGenerator:
-    """Provide predictable responses without calling an LLM."""
+    """Provide predictable structured responses without an LLM."""
 
     def generate(self, objective, evidence):
         return GeneratedAnswer(
-            answer=(
-                "The retrieved record reports a 502 error "
-                "from the checkout endpoint."
-            ),
+            answer="The checkout endpoint returns a 502 error.",
             citations=["evidence-001"],
+            claims=[
+                GeneratedClaim(
+                    claim="The checkout endpoint returns a 502 error.",
+                    evidence_ids=["evidence-001"],
+                )
+            ],
         )
 
 
@@ -110,6 +117,12 @@ class InvalidCitationGenerator:
         return GeneratedAnswer(
             answer="The checkout system is unavailable.",
             citations=["evidence-999"],
+            claims=[
+                GeneratedClaim(
+                    claim="The checkout system is unavailable.",
+                    evidence_ids=["evidence-999"],
+                )
+            ],
         )
 
 
@@ -118,6 +131,39 @@ class FailingResponseGenerator:
 
     def generate(self, objective, evidence):
         raise RuntimeError("Simulated generation failure.")
+
+
+class FakeGroundingVerifier:
+    """Simulate successful claim-level verification."""
+
+    def verify(self, claim, evidence):
+        return ClaimGroundingAssessment(
+            claim=claim,
+            evidence_ids=[item.evidence_id for item in evidence],
+            verdict="supported",
+            rationale="The supplied evidence directly supports the claim.",
+            verifier="test",
+        )
+
+
+class FakeUnsupportedVerifier:
+    """Simulate a claim that cannot be supported by its evidence."""
+
+    def verify(self, claim, evidence):
+        return ClaimGroundingAssessment(
+            claim=claim,
+            evidence_ids=[item.evidence_id for item in evidence],
+            verdict="insufficient",
+            rationale="The evidence does not establish this claim.",
+            verifier="test",
+        )
+
+
+class FailingGroundingVerifier:
+    """Simulate a grounding verification failure."""
+
+    def verify(self, claim, evidence):
+        raise RuntimeError("Simulated verification failure.")
 
 
 @pytest.fixture
@@ -422,6 +468,8 @@ def test_orchestrator_generates_answer_with_valid_citations(
 
     orchestrator.response_generator = FakeResponseGenerator()
 
+    orchestrator.grounding_verifier = FakeGroundingVerifier()
+
     task = AgentTask(
         objective="Investigate the checkout API failure."
     )
@@ -448,6 +496,10 @@ def test_orchestrator_generates_answer_with_valid_citations(
 
     assert result.cited_evidence_ids == ["evidence-001"]
     assert len(recorder.get_traces()) == 1
+
+    assert result.grounding_status == "grounded"
+    assert len(result.claim_assessments) == 1
+    assert result.claim_assessments[0].verdict == "supported"
 
 
 def test_orchestrator_rejects_unknown_citations(setup_orchestrator):
@@ -501,3 +553,188 @@ def test_orchestrator_preserves_evidence_when_generation_fails(
     assert len(result.evidence) == 1
     assert result.final_answer is not None
     assert "could not be generated" in result.final_answer
+
+
+def test_orchestrator_withholds_unsupported_claims(setup_orchestrator):
+    orchestrator, _ = setup_orchestrator
+
+    orchestrator.response_generator = FakeResponseGenerator()
+    orchestrator.grounding_verifier = FakeUnsupportedVerifier()
+
+    task = AgentTask(
+        objective="Investigate the checkout API failure."
+    )
+
+    result = orchestrator.execute(
+        task,
+        [
+            ToolRequest(
+                tool_name="evidence_search",
+                arguments={"query": "checkout"},
+            )
+        ],
+    )
+
+    assert result.status == "completed"
+    assert result.response_status == "grounding_rejected"
+    assert result.grounding_status == "ungrounded"
+    assert result.cited_evidence_ids == []
+    assert len(result.evidence) == 1
+    assert len(result.claim_assessments) == 1
+    assert result.claim_assessments[0].verdict == "insufficient"
+    assert "No factual answer" in result.final_answer
+
+
+def test_orchestrator_preserves_evidence_when_verification_fails(
+    setup_orchestrator,
+):
+    orchestrator, _ = setup_orchestrator
+
+    orchestrator.response_generator = FakeResponseGenerator()
+    orchestrator.grounding_verifier = FailingGroundingVerifier()
+
+    task = AgentTask(
+        objective="Investigate the checkout API failure."
+    )
+
+    result = orchestrator.execute(
+        task,
+        [
+            ToolRequest(
+                tool_name="evidence_search",
+                arguments={"query": "checkout"},
+            )
+        ],
+    )
+
+    assert result.status == "completed"
+    assert result.response_status == "verification_failed"
+    assert result.grounding_status == "verification_failed"
+    assert result.cited_evidence_ids == []
+    assert len(result.evidence) == 1
+    assert "No verified answer" in result.final_answer
+
+
+class FakeContradictedVerifier:
+    """Simulate evidence that directly contradicts a claim."""
+
+    def verify(self, claim, evidence):
+        return ClaimGroundingAssessment(
+            claim=claim,
+            evidence_ids=[item.evidence_id for item in evidence],
+            verdict="contradicted",
+            rationale="The supplied evidence conflicts with the claim.",
+            verifier="test",
+        )
+
+
+class FakePartiallySupportedGenerator:
+    """Generate one supported and one unsupported claim."""
+
+    def generate(self, objective, evidence):
+        return GeneratedAnswer(
+            answer="The checkout endpoint returns a 502 error. "
+                  "The database is unavailable.",
+            citations=["evidence-001"],
+            claims=[
+                GeneratedClaim(
+                    claim="The checkout endpoint returns a 502 error.",
+                    evidence_ids=["evidence-001"],
+                ),
+                GeneratedClaim(
+                    claim="The database is unavailable.",
+                    evidence_ids=["evidence-001"],
+                ),
+            ],
+        )
+
+
+class FakeMixedGroundingVerifier:
+    """Support the first claim but reject the second."""
+
+    def verify(self, claim, evidence):
+        verdict = (
+            "supported"
+            if "502 error" in claim
+            else "insufficient"
+        )
+
+        return ClaimGroundingAssessment(
+            claim=claim,
+            evidence_ids=[item.evidence_id for item in evidence],
+            verdict=verdict,
+            rationale="Test grounding assessment.",
+            verifier="test",
+        )
+
+
+def test_orchestrator_withholds_contradicted_claims(setup_orchestrator):
+    orchestrator, _ = setup_orchestrator
+
+    orchestrator.response_generator = FakeResponseGenerator()
+    orchestrator.grounding_verifier = FakeContradictedVerifier()
+
+    result = orchestrator.execute(
+        AgentTask(objective="Investigate checkout failures."),
+        [
+            ToolRequest(
+                tool_name="evidence_search",
+                arguments={"query": "checkout"},
+            )
+        ],
+    )
+
+    assert result.response_status == "grounding_rejected"
+    assert result.grounding_status == "ungrounded"
+    assert result.cited_evidence_ids == []
+    assert result.claim_assessments[0].verdict == "contradicted"
+    assert "No factual answer" in result.final_answer
+
+
+def test_orchestrator_returns_only_supported_claims(setup_orchestrator):
+    orchestrator, _ = setup_orchestrator
+
+    orchestrator.response_generator = FakePartiallySupportedGenerator()
+    orchestrator.grounding_verifier = FakeMixedGroundingVerifier()
+
+    result = orchestrator.execute(
+        AgentTask(objective="Investigate checkout failures."),
+        [
+            ToolRequest(
+                tool_name="evidence_search",
+                arguments={"query": "checkout"},
+            )
+        ],
+    )
+
+    assert result.response_status == "partially_grounded"
+    assert result.grounding_status == "partially_grounded"
+    assert len(result.claim_assessments) == 2
+    assert result.claim_assessments[0].verdict == "supported"
+    assert result.claim_assessments[1].verdict == "insufficient"
+    assert "502 error" in result.final_answer
+    assert "database is unavailable" not in result.final_answer
+    assert result.cited_evidence_ids == ["evidence-001"]
+
+
+def test_orchestrator_fails_closed_without_verifier(setup_orchestrator):
+    orchestrator, _ = setup_orchestrator
+
+    orchestrator.response_generator = FakeResponseGenerator()
+    orchestrator.grounding_verifier = None
+
+    result = orchestrator.execute(
+        AgentTask(objective="Investigate checkout failures."),
+        [
+            ToolRequest(
+                tool_name="evidence_search",
+                arguments={"query": "checkout"},
+            )
+        ],
+    )
+
+    assert result.response_status == "verification_not_configured"
+    assert result.grounding_status == "not_assessed"
+    assert result.cited_evidence_ids == []
+    assert len(result.evidence) == 1
+    assert "No verified answer" in result.final_answer

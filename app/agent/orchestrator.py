@@ -3,11 +3,13 @@ from app.agent.plan_validator import PlanValidator
 from app.agent.planner import Planner
 from app.agent.response_generator import (
     CitationValidator,
+    OllamaGroundingVerifier,
     OllamaResponseGenerator,
 )
 from app.agent.schemas import (
     AgentExecutionResult,
     AgentTask,
+    ClaimGroundingAssessment,
     ExecutionPlan,
 )
 from app.monitoring.recorder import TraceRecorder
@@ -24,12 +26,14 @@ class AgentOrchestrator:
         planner: Planner | None = None,
         registry: ToolRegistry | None = None,
         max_steps: int = 5,
+        grounding_verifier: OllamaGroundingVerifier | None = None,
         response_generator: OllamaResponseGenerator | None = None,
     ) -> None:
         self.recorder = recorder
         self.planner = planner
         self.registry = registry
         self.max_steps = max_steps
+        self.grounding_verifier = grounding_verifier
         self.response_generator = response_generator
 
         self.evidence_aggregator = EvidenceAggregator()
@@ -78,18 +82,31 @@ class AgentOrchestrator:
 
         return False
 
+
     def _build_final_answer(
         self,
         task: AgentTask,
         tool_results: list[dict],
         status: str,
-    ) -> tuple[list, str | None, list[str], str]:
-        """Aggregate evidence and generate a validated answer when possible."""
+    ) -> tuple[
+        list,
+        str | None,
+        list[str],
+        str,
+        list[ClaimGroundingAssessment],
+        str,
+    ]:
+        """Generate, verify and enforce claim-level grounding."""
 
         evidence = self.evidence_aggregator.aggregate(tool_results)
 
+        empty_assessments = []
+
         if status in {"failed", "requires_approval"}:
-            return evidence, None, [], "not_generated"
+            return (
+                evidence, None, [], "not_generated",
+                empty_assessments, "not_assessed",
+            )
 
         if not evidence:
             if status == "no_results":
@@ -104,10 +121,16 @@ class AgentOrchestrator:
                     "I cannot provide an evidence-grounded answer."
                 )
 
-            return evidence, answer, [], "no_evidence"
+            return (
+                evidence, answer, [], "no_evidence",
+                empty_assessments, "not_assessed",
+            )
 
         if self.response_generator is None:
-            return evidence, None, [], "not_configured"
+            return (
+                evidence, None, [], "not_configured",
+                empty_assessments, "not_assessed",
+            )
 
         try:
             generated = self.response_generator.generate(
@@ -116,42 +139,145 @@ class AgentOrchestrator:
             )
 
         except Exception:
-            # A response-generation failure must not erase successful
-            # tool execution or change the underlying execution status.
             return (
                 evidence,
-                "Evidence was retrieved, but the final response could "
-                "not be generated. The retrieved evidence is available "
-                "for inspection.",
+                "Evidence was retrieved, but the final response "
+                "could not be generated. The retrieved evidence "
+                "is available for inspection.",
                 [],
                 "generation_failed",
+                empty_assessments,
+                "not_assessed",
             )
 
-        is_valid = self.citation_validator.validate(
-            answer=generated,
-            evidence=evidence,
-        )
-
-        if not is_valid:
+        if not self.citation_validator.validate(generated, evidence):
             return (
                 evidence,
-                "Evidence was retrieved, but the generated response "
-                "did not contain valid references to the retrieved "
-                "evidence. No grounded answer is being presented.",
+                "Evidence was retrieved, but the generated claims "
+                "did not contain valid evidence references. "
+                "No grounded answer is being presented.",
                 [],
                 "invalid_citations",
+                empty_assessments,
+                "not_assessed",
             )
 
-        citations = generated.citations
+        if self.grounding_verifier is None:
+            return (
+                evidence,
+                "Evidence was retrieved, but claim-level grounding "
+                "verification is not configured. No verified answer "
+                "is being presented.",
+                [],
+                "verification_not_configured",
+                empty_assessments,
+                "not_assessed",
+            )
 
-        citation_text = " ".join(
-            f"[{citation}]"
-            for citation in citations
+        evidence_by_id = {
+            item.evidence_id: item
+            for item in evidence
+        }
+
+        assessments = []
+
+        try:
+            for claim in generated.claims:
+                claim_evidence = [
+                    evidence_by_id[evidence_id]
+                    for evidence_id in claim.evidence_ids
+                ]
+
+                assessment = self.grounding_verifier.verify(
+                    claim=claim.claim,
+                    evidence=claim_evidence,
+                )
+
+                # Do not trust a verifier's returned claim identity or
+                # evidence references. Bind them to the original input.
+                assessment = ClaimGroundingAssessment(
+                    claim=claim.claim,
+                    evidence_ids=claim.evidence_ids,
+                    verdict=assessment.verdict,
+                    rationale=assessment.rationale,
+                    verifier=assessment.verifier,
+                )
+
+                assessments.append(assessment)
+
+        except Exception:
+            return (
+                evidence,
+                "Evidence was retrieved, but claim-level grounding "
+                "verification failed. No verified answer is being presented.",
+                [],
+                "verification_failed",
+                assessments,
+                "verification_failed",
+            )
+
+        supported = [
+            assessment
+            for assessment in assessments
+            if assessment.verdict == "supported"
+        ]
+
+        if not supported:
+            return (
+                evidence,
+                "The generated claims could not be sufficiently "
+                "grounded in the retrieved evidence. No factual "
+                "answer is being presented as verified.",
+                [],
+                "grounding_rejected",
+                assessments,
+                "ungrounded",
+            )
+
+        supported_claims = [
+            assessment.claim
+            for assessment in supported
+        ]
+
+        supported_citations = list(dict.fromkeys(
+            evidence_id
+            for assessment in supported
+            for evidence_id in assessment.evidence_ids
+        ))
+
+        final_answer = "\n".join(
+            f"- {claim}"
+            for claim in supported_claims
         )
 
-        final_answer = f"{generated.answer}\n\nSources: {citation_text}"
+        final_answer += "\n\nSources: " + " ".join(
+            f"[{citation}]"
+            for citation in supported_citations
+        )
 
-        return evidence, final_answer, citations, "generated"
+        all_supported = len(supported) == len(assessments)
+
+        if all_supported:
+            grounding_status = "grounded"
+            response_status = "generated"
+        else:
+            grounding_status = "partially_grounded"
+            response_status = "partially_grounded"
+
+            final_answer += (
+                "\n\nNote: Some generated claims were withheld "
+                "because the retrieved evidence did not sufficiently "
+                "support them."
+            )
+
+        return (
+            evidence,
+            final_answer,
+            supported_citations,
+            response_status,
+            assessments,
+            grounding_status,
+        )
 
     def execute(
         self,
@@ -248,6 +374,8 @@ class AgentOrchestrator:
             final_answer,
             cited_evidence_ids,
             response_status,
+            claim_assessments,
+            grounding_status,
         ) = self._build_final_answer(
             task=task,
             tool_results=collected_results,
@@ -266,4 +394,6 @@ class AgentOrchestrator:
             final_answer=final_answer,
             cited_evidence_ids=cited_evidence_ids,
             response_status=response_status,
+            claim_assessments=claim_assessments,
+            grounding_status=grounding_status,
         )

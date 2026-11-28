@@ -30,8 +30,10 @@ from app.agent.planner import (
     OllamaPlanner,
     OpenAIPlanner,
 )
-
-from app.agent.response_generator import OllamaResponseGenerator
+from app.agent.response_generator import (
+    OllamaGroundingVerifier,
+    OllamaResponseGenerator,
+)
 
 load_dotenv()
 
@@ -141,6 +143,7 @@ def get_agent_orchestrator() -> AgentOrchestrator:
             detail="AGENT_MAX_STEPS must be between 1 and 10.",
         )
 
+    grounding_verifier = None
     response_generator = None
 
     if provider == "ollama":
@@ -177,6 +180,12 @@ def get_agent_orchestrator() -> AgentOrchestrator:
         )
 
         response_generator = OllamaResponseGenerator(
+            model=ollama_model,
+            base_url=ollama_base_url,
+            timeout=ollama_timeout,
+        )
+
+        grounding_verifier = OllamaGroundingVerifier(
             model=ollama_model,
             base_url=ollama_base_url,
             timeout=ollama_timeout,
@@ -219,6 +228,7 @@ def get_agent_orchestrator() -> AgentOrchestrator:
         registry=registry,
         max_steps=max_steps,
         response_generator=response_generator,
+        grounding_verifier=grounding_verifier,
     )
 
 

@@ -98,22 +98,52 @@ class EvidenceItem(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+class GeneratedClaim(BaseModel):
+    """A single factual statement with its own evidence references."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    claim: str = Field(min_length=1, max_length=2000)
+    evidence_ids: list[str] = Field(min_length=1)
+
+    @field_validator("claim")
+    @classmethod
+    def claim_must_not_be_blank(cls, value: str) -> str:
+        normalized = value.strip()
+        if not normalized:
+            raise ValueError("Claim must not be blank.")
+        return normalized
+
+
+class ClaimGroundingAssessment(BaseModel):
+    """Record the verifier's assessment of one generated claim."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    claim: str = Field(min_length=1)
+    evidence_ids: list[str] = Field(min_length=1)
+    verdict: str = Field(
+        pattern="^(supported|contradicted|insufficient)$"
+    )
+    rationale: str = Field(min_length=1, max_length=2000)
+    verifier: str = "ollama"
+
+
 class GeneratedAnswer(BaseModel):
-    """Represent an LLM-generated answer and its evidence references."""
+    """Represent a response as independently verifiable claims."""
 
     model_config = ConfigDict(extra="forbid")
 
     answer: str = Field(min_length=1)
     citations: list[str] = Field(default_factory=list)
+    claims: list[GeneratedClaim] = Field(min_length=1)
 
     @field_validator("answer")
     @classmethod
     def answer_must_not_be_blank(cls, value: str) -> str:
         normalized = value.strip()
-
         if not normalized:
             raise ValueError("Generated answer must not be blank.")
-
         return normalized
 
 
@@ -124,11 +154,7 @@ class AgentExecutionResult(BaseModel):
 
     task_id: UUID
     status: str = Field(min_length=1)
-
-    tool_results: list[dict[str, Any]] = Field(
-        default_factory=list,
-    )
-
+    tool_results: list[dict[str, Any]] = Field(default_factory=list)
     plan: ExecutionPlan | None = None
     message: str = Field(min_length=1)
 
@@ -137,12 +163,15 @@ class AgentExecutionResult(BaseModel):
     cited_evidence_ids: list[str] = Field(default_factory=list)
     response_status: str = "not_generated"
 
-    @field_validator("status", "message", "response_status")
+    claim_assessments: list[ClaimGroundingAssessment] = Field(
+        default_factory=list
+    )
+    grounding_status: str = "not_assessed"
+
+    @field_validator("status", "message", "response_status", "grounding_status")
     @classmethod
     def values_must_not_be_blank(cls, value: str) -> str:
         normalized = value.strip()
-
         if not normalized:
             raise ValueError("Value must not be blank.")
-
         return normalized
