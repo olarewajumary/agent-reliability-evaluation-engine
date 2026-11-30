@@ -74,6 +74,7 @@ class EvidenceAggregator:
                             source_id=source_id,
                             content=content,
                             metadata=record,
+                            trust_level="untrusted",
                         )
                     )
 

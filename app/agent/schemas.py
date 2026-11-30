@@ -1,7 +1,6 @@
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
-
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -87,7 +86,7 @@ class ExecutionPlan(BaseModel):
 
 
 class EvidenceItem(BaseModel):
-    """Represent an attributable piece of retrieved evidence."""
+    """Represent attributable evidence from an untrusted external source."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -96,6 +95,8 @@ class EvidenceItem(BaseModel):
     source_id: str | None = None
     content: str = Field(min_length=1)
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    trust_level: Literal["untrusted"] = "untrusted"
 
 
 class GeneratedClaim(BaseModel):
